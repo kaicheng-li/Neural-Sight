@@ -4,6 +4,13 @@ import threading
 import logging
 from contextlib import contextmanager
 from typing import List, Dict, Any, Optional
+from transformers import CLIPProcessor, CLIPModel
+from PIL import Image
+import torch
+# 初始化 CLIP
+device = "cuda" if torch.cuda.is_available() and torch is not None else "cpu"
+CLIP_MODEL = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device)
+CLIP_PROCESSOR = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
 
 import cv2
 import mediapipe as mp
@@ -198,21 +205,45 @@ def generate_realtime_guidance(hand_info, target_info, h, w):
 def process_frame(frame: np.ndarray, target_label: str, target_selected: bool = False) -> Dict[str, Any]:
     now = time.time()
     h, w, _ = frame.shape
-    results = YOLO_MODEL(frame, verbose=False, conf=0.5)[0]
+    results = YOLO_MODEL(frame, verbose=False, conf=0.25)[0]
     target_info = None
     detections: List[Dict[str, Any]] = []
 
+    crops = []
+    box_list = []
+
     for box in results.boxes:
-        label = YOLO_MODEL.names[int(box.cls[0])]
         x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+        label = YOLO_MODEL.names[int(box.cls[0])]
         conf = float(box.conf[0])
         detections.append(
             {"label": label, "confidence": conf, "bbox": [float(x1), float(y1), float(x2), float(y2)]}
         )
-        if target_info is None and label == target_label:
-            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-            area = (x2 - x1) * (y2 - y1) / (h * w)
-            target_info = {"center": (cx, cy), "bbox": (x1, y1, x2, y2), "area": area, "conf": conf}
+        # 准备 CLIP 匹配数据：将 YOLO 框出来的物体裁剪出来
+        crop = frame[int(y1):int(y2), int(x1):int(x2)]
+
+        if crop.size > 0:
+            crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            crops.append(Image.fromarray(crop_rgb))
+            box_list.append({"center": ((x1+x2)/2, (y1+y2)/2), "bbox": (x1,y1,x2,y2), "conf": conf})
+
+    if target_selected and crops and target_label:
+        with torch.no_grad():
+            inputs = CLIP_PROCESSOR(text=[target_label], images=crops, return_tensors="pt", padding=True).to(device)
+            outputs = CLIP_MODEL(**inputs)
+            logits_per_image = outputs.logits_per_image
+            probs = logits_per_image.softmax(dim=0).cpu().numpy()
+            
+            best_idx = np.argmax(probs)
+            # 如果匹配概率超过阈值，则认定为目标
+            if float(probs[best_idx]) > 0.3: 
+                match_box = box_list[best_idx]
+                target_info = {
+                    "center": match_box["center"],
+                    "bbox": match_box["bbox"],
+                    "area": (match_box["bbox"][2]-match_box["bbox"][0])*(match_box["bbox"][3]-match_box["bbox"][1])/(h*w),
+                    "conf": float(probs[best_idx])
+                }
 
     hand_center = None
     img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -353,23 +384,36 @@ def listen_for_commands():
     recognizer = sr.Recognizer()
     recognizer.energy_threshold = 4000
     mic = sr.Microphone()
-    commands_map = {"bottle": "bottle", "cup": "cup", "phone": "phone"}
+
+    with mic as source:
+        # 录音前先听一下背景音
+        recognizer.adjust_for_ambient_noise(source, duration=1)
 
     while True:
         try:
             with mic as source:
-                audio = recognizer.listen(source, phrase_time_limit=4)
-            text = recognizer.recognize_google(audio, language="en-US").lower()
-            logging.info("Voice command: %s", text)
-            for k, v in commands_map.items():
-                if k in text:
-                    state.target_label = v
-                    speak_async(f"Target set to {v}")
-                    state.last_command = text
-                    break
-        except Exception as e:
-            logging.warning("Voice listen error: %s", e)
-            time.sleep(2)
+                audio = recognizer.listen(source, phrase_time_limit=5)
+            # 使用中文识别(如果是中文用户)
+            text = ""
+            # 优先尝试中文
+            try:
+                text = recognizer.recognize_google(audio, language="zh-CN")
+            except:
+                # 失败后尝试英文
+                try:
+                    text = recognizer.recognize_google(audio, language="en-US")
+                except:
+                    continue
+            
+            if text.strip():
+                logging.info(f"识别到指令: {text}")
+                state.target_label = text.strip()
+                state.target_selected = True
+                state.phase = "searching"
+                speak_async(f"好的，开始寻找{text}")
+                
+        except Exception:
+            time.sleep(1)
 
 # ============ 路由 ============
 @app.get("/")
