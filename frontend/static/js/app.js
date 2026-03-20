@@ -128,25 +128,21 @@ function drawDetections(data) {
     }
 }
 
-function updateInstruction(instr) {
-    const text = normalizeText(instr);
-    if (!text) {
-        const el = document.getElementById('instruction');
-        if (el) el.textContent = instr || '';
-        return;
-    }
+function updateInstruction(data) {
+    const text = normalizeText(data.instruction);
+    if (!text) return;
+    // 智能频率控制：根据 distance_ratio 调整
+    // 距离越近，SPEAK_COOLDOWN_MS 越小，播报就越急促像“倒车雷达”
+    const dynamicCooldown = data.distance_ratio > 0.15 ? 400 : 1500;
 
-    // 一轮任务结束后清空前端目标缓存，允许下一轮继续选择同一目标。
-    if (text.includes('任务完成')) {
-        currentTarget = "";
-    }
-
-    if (shouldSpeakInstruction(text)) {
-        speak(text);
+    if (shouldSpeakInstruction(text, dynamicCooldown)) {
+        speak(text); 
         lastInstruction = text;
+        lastSpokenAt = Date.now(); // 记录本次播报时间
     }
+    
     const el = document.getElementById('instruction');
-    if (el) el.textContent = instr;
+    if (el) el.textContent = data.instruction;
 }
 
 function normalizeText(text) {
@@ -165,7 +161,7 @@ function isGuidanceInstruction(text) {
         || text.includes('稍微后退一点');
 }
 
-function shouldSpeakInstruction(text) {
+function shouldSpeakInstruction(text, cooldownMs) {
     const now = Date.now();
     if (text === lastInstruction) {
         // 引导类指令允许按固定频率重复播报，避免用户只听到一次。
@@ -182,7 +178,7 @@ function shouldSpeakInstruction(text) {
         lastFoundSpokenAt = now;
     }
 
-    if (now - lastSpokenAt < SPEAK_COOLDOWN_MS) {
+    if (now - lastSpokenAt < cooldownMs) {
         return false;
     }
 
@@ -241,23 +237,12 @@ function setupVoiceInput() {
         if (isSpeaking) return;
         lastVoiceTime = Date.now();
         clearTimeout(listenTimeout);
-        let found = false;
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-            if (!event.results[i].isFinal) continue;
-            const text = event.results[i][0].transcript.trim();
-            if (text.includes("瓶")) {
-                setTargetWithFeedback("bottle", "正在寻找瓶子。");
-                found = true;
-            } else if (text.includes("杯")) {
-                setTargetWithFeedback("cup", "正在寻找杯子。");
-                found = true;
-            } else if (text.includes("手机")) {
-                setTargetWithFeedback("phone", "正在寻找手机。");
-                found = true;
-            }
-        }
-        if (!found) {
-            speak("未能识别您的语音，请再说一次", { cooldownMs: 5000 });
+        // 直接获取用户说的最后一句话，不带任何关键词过滤
+        const text = event.results[event.results.length - 1][0].transcript.trim();
+        
+        if (text.length > 0) {
+            // 直接将用户说的内容设定为查找目标（比如：“找我的黑色钱包”）
+            setTargetWithFeedback(text, `正在为您寻找：${text}`);
         }
         restartListenTimeout();
     };
