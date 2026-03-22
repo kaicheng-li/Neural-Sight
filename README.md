@@ -1,8 +1,8 @@
-# SmartReach Accessibility Edition
+# Neural-Sight: Vision Intelligence Assistant
 
 **Vision-Guided Object Grasping Assistant for Blind Users**
 
-一个专为盲人用户设计的实时视觉引导系统。通过计算机视觉和自然语言语音交互，帮助视障用户准确抓取目标物体。
+Neural-Sight 是一个专为盲人用户设计的实时视觉引导系统。通过计算机视觉和自然语言语音交互，帮助视障用户准确抓取目标物体。
 
 ## 核心设计理念
 
@@ -14,26 +14,28 @@
 
 ## 功能特性
 
-✅ **语音命令识别**：用户可以说"Find bottle"、"Find cup"等来指定目标物体  
-✅ **实时语音指导**：系统播报方向指令（"Left", "Right", "Forward" 等）  
-✅ **动态播报频率**：距离越近，播报越频繁，语速越快（类似倒车雷达）  
-✅ **高精度检测**：YOLOv8 物体检测 + MediaPipe 手部追踪  
-✅ **后台监听**：系统启动后自动进入语音监听状态  
-✅ **可选调试界面**：提供 Web 界面用于调试和演示（但不是必需的）  
+✅ **智能语音指令识别**：支持“帮我找...”、“哪里有...”等自然语言唤醒词，过滤环境噪音  
+✅ **实时语音与雷达指导**：系统播报方向指令，并伴有随距离变化的“音频雷达”频率  
+✅ **动态播报频率**：距离越近，播报越频繁，语速越快  
+✅ **高精度检测与重排**：YOLOv8 物体检测 + CLIP 开放词汇表重排 + MediaPipe Tasks 手部追踪  
+✅ **抗噪性能优化**：内置置信度阈值过滤，有效平衡环境噪音与指令识别  
+✅ **沉浸式 Web 界面**：采用毛玻璃特效（Glassmorphism）的现代化调试与演示界面  
 
 ## 项目结构
 
 ```
-SmartReach_Accessibility/
+Neural-Sight/
 ├── backend/
-│   └── main.py              # FastAPI 后端（语音优先）
+│   ├── main.py              # FastAPI 后端入口
+│   ├── vision.py            # 视觉处理引擎 (YOLO + CLIP + MediaPipe Tasks)
+│   ├── guidance.py          # 智能播报与逻辑管理
+│   └── hand_landmarker.task # 手部追踪模型文件
 ├── frontend/
-│   ├── index.html           # 调试界面（可选）
+│   ├── index.html           # 现代化 UI 界面
 │   └── static/
 │       └── js/
-│           └── app.js       # 前端逻辑
+│           └── app.js       # 前端逻辑与音频雷达
 ├── requirements.txt         # Python 依赖
-├── run.sh                   # 启动脚本
 └── README.md               # 本文件
 ```
 
@@ -73,16 +75,13 @@ python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
 
 系统支持以下语音命令：
 
-| 命令 | 效果 |
-|------|------|
-| "Find bottle" | 开始检测瓶子 |
-| "Find cup" | 开始检测杯子 |
-| "Find phone" / "Find cell phone" | 开始检测手机 |
-| "Find mouse" | 开始检测鼠标 |
-| "Find keyboard" | 开始检测键盘 |
-| "Start" | 启动系统 |
-| "Stop" | 停止系统 |
+| 类别 | 唤醒词示例 | 效果 |
+|------|------------|------|
+| **搜索指令** | “帮我找杯子”、“我想找手机” | 激活目标检测与引导 |
+| **状态查询** | “你在干嘛”、“当前状态” | 播报当前寻找的目标 |
+| **通用指令** | “开始”、“停止” | 启动或挂起检测流程 |
 
+**注意**：为了防止噪音干扰，系统现在需要听到明确的唤醒词（如“帮我找”）才会切换目标。
 ### 5. 跟随语音指导
 
 系统会不断播报指令，例如：
@@ -164,10 +163,10 @@ A: 可以，但需要适配移动设备的摄像头和麦克风 API。建议使�
 
 ## 技术栈
 
-- **后端框架**：FastAPI + Uvicorn
-- **计算机视觉**：OpenCV, YOLOv8, MediaPipe
-- **语音处理**：pyttsx3 (TTS), SpeechRecognition (STT)
-- **前端**：HTML5, TailwindCSS, Vanilla JavaScript（可选调试界面）
+- **后端框架**：FastAPI + Uvicorn (仅处理计算机视觉逻辑)
+- **计算机视觉**：OpenCV, YOLOv8, CLIP, MediaPipe Tasks
+- **语音与音效**：Web Speech API (Recognition & Synthesis)
+- **前端实现**：现代化 Vanilla JS + CSS (Glassmorphism UI)
 
 ## 无障碍设计原则
 
