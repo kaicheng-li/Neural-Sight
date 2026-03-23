@@ -6,13 +6,19 @@
 // ─── Audio Radar ─────────────────────────────────────────────────────────────
 class AudioRadar {
     constructor() {
-        this.ctx      = new (window.AudioContext || window.webkitAudioContext)();
+        this.ctx = null;
         this.interval = null;
     }
 
     beep(freq = 880, duration = 50, vol = 0.05) {
-        if (this.ctx.state === 'suspended') this.ctx.resume();
-        const osc  = this.ctx.createOscillator();
+        if (!this.ctx) {
+            this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (this.ctx.state === 'suspended') {
+            this.ctx.resume().catch(() => { });
+        }
+        if (this.ctx.state === 'suspended') return;
+        const osc = this.ctx.createOscillator();
         const gain = this.ctx.createGain();
         osc.connect(gain);
         gain.connect(this.ctx.destination);
@@ -29,7 +35,7 @@ class AudioRadar {
         clearInterval(this.interval);
         if (areaRatio <= 0) return;
         const intervalMs = Math.max(100, 900 - areaRatio * 4000);
-        const freq       = 400 + areaRatio * 1800;
+        const freq = 400 + areaRatio * 1800;
         this.interval = setInterval(() => this.beep(freq, 40, 0.04), intervalMs);
     }
 
@@ -42,28 +48,28 @@ class AudioRadar {
 // ─── Main App ─────────────────────────────────────────────────────────────────
 class NeuralSightApp {
     constructor() {
-        this.videoEl       = document.getElementById('video');
-        this.overlayEl     = document.getElementById('overlay');
+        this.videoEl = document.getElementById('video');
+        this.overlayEl = document.getElementById('overlay');
         this.instructionEl = document.getElementById('instruction');
 
         // Reusable off-screen canvas
-        this._canvas    = document.createElement('canvas');
-        this._canvas.width  = 640;
+        this._canvas = document.createElement('canvas');
+        this._canvas.width = 640;
         this._canvas.height = 480;
-        this._ctx2d     = this._canvas.getContext('2d');
+        this._ctx2d = this._canvas.getContext('2d');
 
-        this.radar         = new AudioRadar();
-        this.isSending     = false;
-        this.isSpeaking    = false;
+        this.radar = new AudioRadar();
+        this.isSending = false;
+        this.isSpeaking = false;
         this.isUserSpeaking = false;
         this._isListeningLogical = false; // Tracks if voice interaction is active (vs auto-restart)
         this.currentTarget = '';       // Extracted noun from user command
-        this.phase         = 'idle';
-        this.currentLang   = 'zh-CN'; // Default: Chinese
-        this.lastInstruction  = '';
-        this.lastSpeakTime    = 0;
-        this._speakTimer      = null;
-        this._pendingCommand  = null;  // Buffer last command if TTS is busy
+        this.phase = 'idle';
+        this.currentLang = 'zh-CN'; // Default: Chinese
+        this.lastInstruction = '';
+        this.lastSpeakTime = 0;
+        this._speakTimer = null;
+        this._pendingCommand = null;  // Buffer last command if TTS is busy
 
         this.init();
     }
@@ -74,15 +80,78 @@ class NeuralSightApp {
         await this.setupCamera();
         this.setupSpeechRecognition();
 
-        // Vision inference loop: unthrottled for real-time responsiveness (up to ~12 FPS local)
-        setInterval(() => this.sendFrame(), 80);
+        // Connect High-Availability WebSocket instead of HTTP polling
+        this.ws = new WebSocket(`ws://${location.host}/ws/infer`);
+        this.ws.binaryType = 'blob';
+
+        this.ws.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            console.log('[NeuralSight] ws.onmessage:', data);
+            this.isSending = false; // Release lock for next frame
+
+            if (data.instruction && data.instruction.includes("抓到了，指引完成！任务结束。")) {
+                this.speakThen(data.instruction, () => this._resetAfterCompletion());
+                return; // 防止后续 sendFrame 递归死循环
+            }   
+
+            if (data.error) {
+                setTimeout(() => this.sendFrame(), 100);
+                return;
+            }
+
+            this.phase = data.phase || 'idle';
+
+            // --- 核心修复：更严谨的 UI 更新逻辑 ---
+            if (this.currentTarget) {
+                // 只有当后端真的传回了有效的引导词（非空）时，才更新 UI
+                if (data.instruction && data.instruction.trim() !== "") {
+                    this.instructionEl.textContent = data.instruction;
+                } 
+                // 如果后端返回指令为空，但我们还在搜索相位，保留“正在寻找 [目标]”
+                else if (this.phase === 'searching' || this.phase === 'locked') {
+                    const prefix = this.currentLang === 'zh-CN' ? '正在寻找：' : 'Searching for: ';
+                    this.instructionEl.textContent = prefix + this.currentTarget;
+                }
+            } else {
+                // 没目标时才显示等待指令
+                this.instructionEl.textContent =
+                    this.currentLang === 'zh-CN' ? '等待您的指令…' : 'Awaiting your command…';
+            }
+
+            this._updateRadar(this.phase, data.distance_ratio || 0);
+            this._updateHaptic(this.phase, data.distance_ratio || 0);
+            this._updateStats(data.distance_ratio || 0, data);
+
+            if (this.phase === 'searching' && !data.target_detected) {
+                this.radar.stop();
+            }
+
+            if (data.instruction && this.phase !== 'idle' && this.phase !== 'completed') {
+                this._maybeSpeak(data.instruction, this.phase, data.distance_ratio);
+            }
+            if (data.instruction && data.phase === 'completed') {
+                this._maybeSpeak(data.instruction, data.phase, 1.0);
+            }
+
+            // Unlocked FPS: Immediately push next frame upon resolution of previous
+            this.sendFrame();
+        };
+
+        this.ws.onopen = () => {
+            this.sendFrame(); // kick off the ultra-low-latency recursive loop
+        };
+
+        this.ws.onclose = () => {
+            console.warn("WebSocket closed, reloading...");
+            setTimeout(() => location.reload(), 2000);
+        };
 
         // Startup greeting — start listening only after TTS ends
         this.speakThen(
             this.currentLang === 'zh-CN'
                 ? 'Neural Sight 已就绪。请告诉我您想找什么，例如：帮我找杯子。'
                 : 'Neural Sight is ready. Tell me what to find, for example: find my cup.',
-            () => this._startListening()
+            () => this._startListening(true)
         );
     }
 
@@ -93,18 +162,18 @@ class NeuralSightApp {
             await new Promise(r => { this.videoEl.onloadedmetadata = r; });
             // Only set canvas INTERNAL resolution to match camera native dims.
             // Display sizing is handled entirely by CSS (width:100% on the video element).
-            this.overlayEl.width  = this.videoEl.videoWidth  || 640;
+            this.overlayEl.width = this.videoEl.videoWidth || 640;
             this.overlayEl.height = this.videoEl.videoHeight || 480;
         };
 
         try {
-            // First attempt: Request highest priority HD camera with NO audio
+            // First attempt: Request highest priority HD camera with SAFE facingMode
             // (Web Speech SR will manage its own audio streams)
             await tryGet({
                 video: {
-                    facingMode: 'environment',
-                    width:  { ideal: 1280 },
-                    height: { ideal: 720 }
+                    width: { ideal: 1920 },
+                    height: { ideal: 1080 },
+                    facingMode: { ideal: 'environment' } // Avoid hard requirement which causes PC failures
                 }
             });
         } catch {
@@ -130,16 +199,16 @@ class NeuralSightApp {
         }
 
         this.recognition = new SR();
-        this.recognition.lang            = this.currentLang;
-        this.recognition.continuous      = false;   // Segmented: fast commit, no 10s wait
-        this.recognition.interimResults  = false;
+        this.recognition.lang = this.currentLang;
+        this.recognition.continuous = true;
+        this.recognition.interimResults = true;
         this.recognition.maxAlternatives = 1;
 
         // Immediately yield to user, cancel TTS
         this.recognition.onspeechstart = () => {
             window.speechSynthesis.cancel();
             this.isUserSpeaking = true;
-            this.isSpeaking     = false;
+            this.isSpeaking = false;
             clearTimeout(this._speakTimer);
         };
 
@@ -148,84 +217,98 @@ class NeuralSightApp {
         };
 
         this.recognition.onresult = (e) => {
-            const result = e.results[e.results.length - 1];
-            if (result.isFinal) {
-                this.radar.beep(660, 80, 0.04); // Subtle "captured" tone
-                this._processCommand(result[0].transcript.trim());
+            let interimTranscript = '';
+            for (let i = e.resultIndex; i < e.results.length; ++i) {
+                if (e.results[i].isFinal) {
+                    this.radar.beep(660, 80, 0.04);
+                    this._processCommand(e.results[i][0].transcript.trim());
+                    return;
+                } else {
+                    interimTranscript += e.results[i][0].transcript;
+                }
+            }
+            // Show real-time partial feedback in the UI
+            if (interimTranscript) {
+                this.instructionEl.placeholder = (this.currentLang === 'zh-CN' ? '正在听：' : 'Hearing: ') + interimTranscript;
             }
         };
 
         this.recognition.onerror = (e) => {
-            // 'no-speech' is normal — don't alert the user
-            if (e.error !== 'no-speech' && e.error !== 'aborted') {
+            if (e.error === 'network') {
+                this.instructionEl.placeholder = "⚠️ 语音识别网络异常，正在重试...";
+                this._sttRetryTime = 5000; // Cool down if network is shaky
+            } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
                 console.warn('STT error:', e.error);
+                this._sttRetryTime = 300;
             }
         };
 
-        // Auto-restart: creates the "always listening" feel without continuous=true
         this.recognition.onend = () => {
             if (!this.isUserSpeaking) {
-                setTimeout(() => this._startListening(true), 300); // true = isAutoRestart
+                setTimeout(() => this._startListening(true), this._sttRetryTime || 300);
             }
         };
+    }
+
+    // ─── Voice Interaction Management (Encapsulated) ──────────────────────────
+
+    _beep(freq, duration = 80) {
+        this.radar.beep(freq, duration, 0.4);
     }
 
     _startListening(isAutoRestart = false) {
-        if (this.isSpeaking) return;   // Never listen while TTS is playing (prevents echo)
+        // Clear stuck flags if called manually
+        if (!isAutoRestart) { this.isSpeaking = false; }
+
+        if (this.isSpeaking) {
+            console.log("Mic blocked by TTS.");
+            return;
+        }
+
         try {
             this.recognition.start();
+            // VISUAL FEEDBACK: Let user know the mic is definitely ON
+            this.instructionEl.placeholder = (this.currentLang === 'zh-CN' ? '🟢 正在监听，请下指令...' : '🟢 Listening, say something...');
+
             if (!this._isListeningLogical && !isAutoRestart) {
                 this._isListeningLogical = true;
-                // Soft double beep to indicate "listening now" (only on logical transition)
-                setTimeout(() => this.radar.beep(520, 80, 0.02), 0);
-                setTimeout(() => this.radar.beep(650, 80, 0.02), 120);
+                this.radar.beep(750, 80, 0.4);
             }
-        } catch (_) {}
+        } catch (_) { }
     }
 
     _stopListening() {
-        try { this.recognition.stop(); } catch (_) {}
-        if (this._isListeningLogical) {
-            this._isListeningLogical = false;
-            // Soft single descending beep to indicate "stopped listening"
-            setTimeout(() => this.radar.beep(350, 100, 0.02), 0);
-        }
+        try { this.recognition.stop(); } catch (_) { }
     }
 
-    // ─── Voice Command Processing ─────────────────────────────────────────────
-
     _processCommand(text) {
-        if (!text) return;
-        // If TTS is running, buffer the command and replay after it ends
-        if (this.isSpeaking) {
-            this._pendingCommand = text;
-            return;
-        }
-        this._pendingCommand = null;
+        if (!text || this.isSpeaking) return;
+        console.log('[NeuralSight] 用户指令:', text);
+        this.radar.beep(550, 100, 0.3); // Commit Cue: "Boop"
 
-        this.instructionEl.textContent = (this.currentLang === 'zh-CN' ? '思考中：' : 'Thinking: ') + text;
+        // --- 核心修复：立即更新 UI 状态 ---
+        this.currentTarget = text; // 先假设这就是目标，让 UI 转起来
+        this.instructionEl.textContent = (this.currentLang === 'zh-CN' ? '正在寻找：' : 'Searching: ') + text;
+        this.instructionEl.placeholder = "已接收指令...";
 
         fetch('/api/think', {
-            method:  'POST',
+            method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body:    JSON.stringify({ text }),
+            body: JSON.stringify({ text }),
         })
-        .then(r => r.json())
-        .then(data => this._handleThinkResponse(data))
-        .catch(err => {
-            console.error('Think API error:', err);
-            // Only tell the user if they are idle — don't spam during active navigation
-            if (!this.currentTarget) {
-                this._sayStatus(
-                    this.currentLang === 'zh-CN'
-                        ? '服务连接异常，请稍后再试。'
-                        : 'Connection error. Please try again.'
-                );
-            }
-        });
+            .then(r => r.json())
+            .then(data => { 
+                console.log('[NeuralSight] /api/think 返回:',data);
+                this._handleThinkResponse(data);
+            })
+            .catch(err => {
+                console.error('Think API error:', err);
+                this.radar.beep(300, 200, 0.4); // Error Cue: "Buzz"
+            });
     }
 
     _handleThinkResponse(data) {
+        console.log('[NeuralSight] handleThinkResponse:', data);
         switch (data.status) {
             case 'searching':
                 this.currentTarget = data.target || '';
@@ -277,7 +360,7 @@ class NeuralSightApp {
         }
         this._ctx2d.drawImage(this.videoEl, 0, 0, this._canvas.width, this._canvas.height);
         const blob = await new Promise(r => this._canvas.toBlob(r, 'image/jpeg', 0.85));
-        const fd   = new FormData();
+        const fd = new FormData();
         fd.append('file', blob);
         fd.append('label', label);
         this.radar.beep(1200, 150, 0.08);  // "Snapshot taken" sound
@@ -289,41 +372,31 @@ class NeuralSightApp {
                     this.currentTarget = label;
                 }
             })
-            .catch(() => {});
+            .catch(() => { });
     }
 
     // ─── Vision Inference Loop ────────────────────────────────────────────────
 
     async sendFrame() {
-        if (this.isSending || !this.videoEl.readyState || this.videoEl.readyState < 2) return;
+        if (!this.videoEl.videoWidth || this.isSending || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
         this.isSending = true;
 
-        // Downscale inference frame to max 640px to ensure lighting-fast payload and YOLO decode
-        const scale = Math.min(1, 640 / this.videoEl.videoWidth);
-        const inferW = Math.round(this.videoEl.videoWidth * scale) || 640;
-        const inferH = Math.round(this.videoEl.videoHeight * scale) || 480;
+        // UPGRADE: Increase internal inference width from 640 to 960 to solve the "messy pixel" issue.
+        const scale = Math.min(1, 960 / this.videoEl.videoWidth);
+        const inferW = Math.round(this.videoEl.videoWidth * scale) || 960;
+        const inferH = Math.round(this.videoEl.videoHeight * scale) || 720;
 
-        if (this._canvas.width !== inferW) {
-            this._canvas.width = inferW;
-            this._canvas.height = inferH;
-        }
+        this._canvas.width = inferW;
+        this._canvas.height = inferH;
+        this._ctx2d.drawImage(this.videoEl, 0, 0, inferW, inferH);
 
-        this._ctx2d.drawImage(this.videoEl, 0, 0, this._canvas.width, this._canvas.height);
-        // Low JPEG quality (0.5) is perfect for YOLO & ensures network/b64 parsing adds <5ms delay
-        const blob = await new Promise(r => this._canvas.toBlob(r, 'image/jpeg', 0.5));
-        const fd   = new FormData();
-        fd.append('file', blob);
-
-        try {
-            const res  = await fetch('/api/infer', { method: 'POST', body: fd });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json();
-            this._processVisionResult(data);
-        } catch (err) {
-            console.error('Infer error:', err);
-        } finally {
-            this.isSending = false;
-        }
+        this._canvas.toBlob((blob) => {
+            if (blob && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(blob);
+            } else {
+                this.isSending = false;
+            }
+        }, 'image/jpeg', 0.65);
     }
 
     _processVisionResult(data) {
@@ -371,21 +444,29 @@ class NeuralSightApp {
         if (!text || !this.currentTarget) return;
         if (this.isUserSpeaking || this.isSpeaking) return;
 
-        const now      = Date.now();
+        const now = Date.now();
         const cooldown = phase === 'guiding' ? (dist > 0.12 ? 1200 : 2500) : 6000;
 
         if (text !== this.lastInstruction || now - this.lastSpeakTime > cooldown) {
             this.speak(text);
             this.lastInstruction = text;
-            this.lastSpeakTime   = now;
+            this.lastSpeakTime = now;
         }
     }
+    _resetAfterCompletion() {
+        this.currentTarget = '';
+        this.radar.stop();
+        this.instructionEl.textContent =
+            this.currentLang === 'zh-CN' ? '等待您的指令…' : 'Awaiting your command…';
+        setTimeout(() => this._startListening(true), 700);
+    }
+    
 
     // ─── Canvas Overlay ───────────────────────────────────────────────────────
 
     _updateOverlay(detections, hand) {
         const canvas = this.overlayEl;
-        const ctx    = canvas.getContext('2d');
+        const ctx = canvas.getContext('2d');
         // Users requested: "那些框都不要了" (remove all overlays)
         // Clean the entire visual interface for blind users.
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -401,9 +482,9 @@ class NeuralSightApp {
         this._stopListening();
         window.speechSynthesis.cancel();
 
-        const u  = new SpeechSynthesisUtterance(text);
-        u.lang   = this.currentLang;
-        u.rate   = 1.15;
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = this.currentLang;
+        u.rate = 1.15;
 
         // 10s safety fallback
         this._speakTimer = setTimeout(() => {
@@ -414,7 +495,7 @@ class NeuralSightApp {
                 this._processCommand(cmd);
             }
             // Delay before restarting mic so room echo fades
-            setTimeout(() => this._startListening(), 700);
+            setTimeout(() => this._startListening(true), 700);
         }, 10000);
 
         u.onend = u.onerror = () => {
@@ -426,7 +507,7 @@ class NeuralSightApp {
                 this._processCommand(cmd);
             }
             // 700ms delay: lets room acoustics settle before mic reopens
-            setTimeout(() => this._startListening(), 700);
+            setTimeout(() => this._startListening(true), 700);
         };
 
         window.speechSynthesis.speak(u);
@@ -439,8 +520,8 @@ class NeuralSightApp {
         this.isSpeaking = true;
         this._stopListening();
 
-        const u  = new SpeechSynthesisUtterance(text);
-        u.lang   = this.currentLang;
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = this.currentLang;
 
         this._speakTimer = setTimeout(() => {
             this.isSpeaking = false;
