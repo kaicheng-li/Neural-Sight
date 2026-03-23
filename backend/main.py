@@ -28,7 +28,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # ─── Neural Sight Models (Pre-loaded on GPU) ─────────────────────────────────
 # User Request: "有啥开源框架全都换掉". Upgrading from YOLOv8n to YOLOv8s architecture.
-MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolov8s-seg.pt")
+MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolov8s-worldv2.pt")
 VISION   = VisionEngine(yolo_model_path=MODEL_PATH)
 GUIDANCE = GuidanceManager(use_chinese=True)
 
