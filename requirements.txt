@@ -1,13 +1,17 @@
-fastapi==0.104.1
-uvicorn==0.24.0
+# 核心 Web 框架
+fastapi==0.109.0
+uvicorn==0.27.0
 python-multipart==0.0.6
-opencv-python==4.8.1.78
-mediapipe==0.10.33
-ultralytics==8.0.195
-numpy==1.26.4
-transformers
-torch
-pillow
-protobuf==3.20.3
-segment-anything
-openai
+websockets==12.0
+
+# 视觉与 AI 推理
+opencv-python==4.9.0.80
+numpy==1.26.3
+torch==2.2.0
+torchvision==0.17.0
+ultralytics==8.1.0
+mediapipe==0.10.9
+
+# 通讯与逻辑
+openai==1.12.0
+python-dotenv==1.0.1
