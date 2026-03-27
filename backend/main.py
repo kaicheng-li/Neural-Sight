@@ -17,8 +17,8 @@ endpoint = "https://models.github.ai/inference"
 model = "openai/gpt-4.1"
 token = os.environ["GITHUB_TOKEN"]
 client = OpenAI(base_url=endpoint,api_key=token,)
-from vision import VisionEngine
-from guidance import GuidanceManager
+from vision import UltimateVisionEngine
+from guidance import UltraGuidanceManager
 
 # Standard regex for Chinese character detection in translation logic
 _HAS_CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -28,9 +28,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # ─── Neural Sight Models (Pre-loaded on GPU) ─────────────────────────────────
 # User Request: "有啥开源框架全都换掉". Upgrading from YOLOv8n to YOLOv8s architecture.
-MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolov8s-worldv2.pt")
-VISION   = VisionEngine(yolo_model_path=MODEL_PATH)
-GUIDANCE = GuidanceManager(use_chinese=True)
+VISION   = UltimateVisionEngine()
+GUIDANCE = UltraGuidanceManager()
 
 # Select GPU if available, otherwise CPU. Force immediate load for ZERO latency.
 device_id = 0 if VISION.device == "cuda" else -1
@@ -131,7 +130,7 @@ def ai_think(body: Dict[str, str] = Body(...)):
         state.target_display = llm_result.get("zh", "")
         state.target_selected = True
 
-    GUIDANCE.reset()
+    GUIDANCE.force_reset()
     fb = f"好的，正在为您寻找：{llm_result.get('zh', '')}。"
     return {
         "status": "searching",
@@ -158,7 +157,7 @@ async def learn_item(file: UploadFile = File(...), label: str = Body(...)):
             state.target_label   = target_en
             state.target_display = target_zh
             state.target_selected = False # This was True, but should be False after learning, until a search is initiated.
-        GUIDANCE.reset()
+        GUIDANCE.force_reset()
         msg = f'已记住"{target_zh}"，现在开始为您定位。' if GUIDANCE.use_chinese \
               else f'Memorized "{target_zh}". Now searching for it.'
         return {"status": "success", "message": msg}
@@ -184,12 +183,12 @@ async def websocket_infer(websocket: WebSocket):
                 continue
 
             t0 = time.time()
-            vision_result = VISION.process_frame(frame, target_text=current_target)
+            vision_result = VISION.process_frame(frame, target_text=current_target,target_desc=display_target)
             vision_result = convert_numpy(vision_result)
-            logging.info(f"[WS] 推理完成，目标: {current_target}, 结果: {vision_result.get('target_info')}, 手: {vision_result.get('hand_center')}")
+            logging.info(f"[WS] 推理完成，目标: {current_target}, 结果: {vision_result.get('target_info')}, 手: {vision_result.get('hand_info')['center'] if vision_result.get('hand_info') else None}")
             
             if current_target:
-                instruction, phase = GUIDANCE.generate_guidance(vision_result, display_target)
+                instruction, phase = GUIDANCE.generate_guidance(vision_result, current_target)
                 logging.info(f"[WS] 指令: {instruction}, 阶段: {phase}")
                 if phase == "completed" or (phase == "idle" and ("完成" in instruction or "到手" in instruction)):
                     logging.info("[WS] 目标已完成，重置状态")
@@ -210,14 +209,23 @@ async def websocket_infer(websocket: WebSocket):
             target_info = vision_result["target_info"]
             if target_info and isinstance(target_info.get("mask"), np.ndarray):
                 target_info["mask"] = target_info["mask"].tolist()
-            hand_center       = vision_result["hand_center"]
+            
+            hand_info = vision_result.get("hand_info")
+            if hand_info:
+                hand_center = hand_info["center"]  # 注意：现在是一个 tuple (x, y) 或 dict
+                # 为了兼容你后面的 guidance.py，如果 guidance 需要 {"x":x, "y":y} 格式：
+                hand_center_dict = {"x": hand_center[0], "y": hand_center[1]}
+                hand_gesture = hand_info.get("gesture", "None") # 确保 key 名一致
+            else:
+                hand_center_dict = None
+                hand_gesture = "None"
             detections_to_draw = [target_info] if target_info else []
-
+            
+            w, h = vision_result["width"], vision_result["height"]
             dist_ratio = 0.0
-            if target_info and hand_center:
-                w, h = vision_result["width"], vision_result["height"]
+            if target_info and hand_center_dict:
                 tx, ty = target_info["center"][0] / w, target_info["center"][1] / h
-                hx, hy = hand_center["x"] / w, hand_center["y"] / h
+                hx, hy = hand_center_dict["x"] / w, hand_center_dict["y"] / h
                 dist = ((tx - hx)**2 + (ty - hy)**2)**0.5
                 dist_ratio = float(max(0.0, 1.0 - (dist * 2.0)))
             elif target_info:
@@ -226,12 +234,12 @@ async def websocket_infer(websocket: WebSocket):
             await websocket.send_json({
                 "instruction":     instruction,
                 "phase":           phase,
-                "width":           vision_result["width"],
-                "height":          vision_result["height"],
-                "detections":      detections_to_draw,
-                "hand_center":     hand_center,
-                "target_detected": target_info is not None,
-                "hand_detected":   hand_center is not None,
+                "width":           w,
+                "height":          h,
+                "detections":      [vision_result["target_info"]] if vision_result.get("target_info") else [],
+                "hand_center":     {"x": vision_result["hand_info"]["center"][0], "y": vision_result["hand_info"]["center"][1]} if vision_result.get("hand_info") else None,
+                "target_detected": vision_result.get("target_info") is not None,
+                "hand_detected":   vision_result.get("hand_info") is not None,
                 "distance_ratio":  dist_ratio,
                 "infer_ms":        round(state.last_infer_ms, 2),
             })
